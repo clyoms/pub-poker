@@ -11,7 +11,6 @@ export type RoomStatus = 'waiting' | 'active' | 'finished';
 export type PlayerStatus = 'active' | 'folded' | 'all_in' | 'sitting_out';
 
 export interface ChipPreset {
-  name: 'Classic' | 'Balanced' | 'High Roller';
   denominations: number[];
   counts: number[];
   smallBlind: number;
