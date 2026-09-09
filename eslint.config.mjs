@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Playwright writes reports and traces into the repository. They are
+    // bundled third-party JavaScript and would drown the real lint output.
+    "playwright-report/**",
+    "test-results/**",
   ]),
 ]);
 

@@ -1,87 +1,65 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Player, Room } from '@/types';
-import { updatePlayer } from '@/lib/supabase';
-import { resolveShowdown } from '@/lib/game-engine';
-import HoleCards from './HoleCards';
+import { isContender } from '@/lib/poker/rules';
+import type { GameState, HandPlayer } from '@/lib/poker/types';
+import CommunityCards from '@/components/CommunityCards';
+import HoleCards from '@/components/HoleCards';
 
 interface Props {
-  room: Room;
-  players: Player[];
-  myId: string;
-  isHost: boolean;
+  state: GameState;
 }
 
-export default function ShowdownReveal({ room, players, myId, isHost }: Props) {
-  const [countdown, setCountdown] = useState(5);
-  const [resolving, setResolving] = useState(false);
-
-  const me = players.find((p) => p.id === myId);
-  const allRevealed = players
-    .filter((p) => p.status === 'active' || p.status === 'all_in')
-    .every((p) => p.revealed);
-
-  // Countdown timer
-  useEffect(() => {
-    if (countdown <= 0) return;
-    const t = setTimeout(() => setCountdown((c) => c - 1), 1000);
-    return () => clearTimeout(t);
-  }, [countdown]);
-
-  // Auto-reveal this player when countdown hits 0
-  useEffect(() => {
-    if (countdown === 0 && me && !me.revealed) {
-      updatePlayer(me.id, { revealed: true });
-    }
-  }, [countdown, me]);
-
-  // Resolve showdown once all players are revealed (host triggers)
-  useEffect(() => {
-    if (allRevealed && isHost && !resolving) {
-      setResolving(true);
-      resolveShowdown(room, players).finally(() => setResolving(false));
-    }
-  }, [allRevealed, isHost, resolving, room, players]);
-
-  function handleReveal() {
-    if (me) updatePlayer(me.id, { revealed: true });
+/**
+ * Who shows, and in what order.
+ *
+ * At an all-in showdown every contender's cards are exposed automatically, so
+ * nobody has to tap anything and nobody can stall the table. The order is the
+ * one the engine recorded at settlement: the last aggressor first, otherwise
+ * clockwise from the first contender left of the button.
+ */
+export function revealOrderFor(state: GameState): HandPlayer[] {
+  const byId = new Map(state.players.map((player) => [player.id, player]));
+  // A settled hand has already decided this. An empty order means the hand
+  // ended on a fold, and nothing is exposed then, so the fallback below must
+  // not quietly start showing cards.
+  if (state.settlement) {
+    return state.settlement.revealOrder
+      .map((id) => byId.get(id))
+      .filter((player): player is HandPlayer => Boolean(player));
   }
+  const contenders = state.players.filter(isContender);
+  const aggressor = state.finalStreetAggressorId
+    ? contenders.find((player) => player.id === state.finalStreetAggressorId)
+    : undefined;
+  const from = aggressor ? (aggressor.seat + 5) % 6 : state.buttonSeat ?? 0;
+  const distance = (seat: number) => (seat - from + 6) % 6 || 6;
+  return [...contenders].sort((left, right) => distance(left.seat) - distance(right.seat));
+}
 
-  // Determine reveal order: last aggressor first, then clockwise; if no aggressor, left of dealer
-  const active = players.filter((p) => p.status === 'active' || p.status === 'all_in');
-  const sorted = [...active].sort((a, b) => a.seat - b.seat);
-  const aggressorSeat = players.find((p) => p.id === room.last_aggressor)?.seat ?? room.dealer_seat;
-  const afterAgg = sorted.filter((p) => p.seat > aggressorSeat);
-  const wrapAgg  = sorted.filter((p) => p.seat <= aggressorSeat);
-  const revealOrder = [...afterAgg, ...wrapAgg];
+export default function ShowdownReveal({ state }: Props) {
+  const order = revealOrderFor(state);
+  if (order.length === 0) return null;
 
   return (
-    <div className="flex flex-col items-center gap-6 px-4">
-      <div className="text-center">
-        <p className="text-lg font-bold text-yellow-300">Showdown!</p>
-        {countdown > 0 ? (
-          <p className="text-4xl font-bold mt-1">{countdown}</p>
-        ) : (
-          <p className="text-sm text-gray-400 mt-1">Tap your cards to reveal</p>
-        )}
-      </div>
-
-      <div className="flex flex-col gap-4 w-full max-w-sm">
-        {revealOrder.map((p) => (
-          <div key={p.id} className="flex items-center justify-between bg-gray-800 rounded-xl px-4 py-3">
-            <span className={`font-semibold ${p.id === myId ? 'text-green-400' : 'text-white'}`}>
-              {p.name}
+    <section aria-label="Showdown" className="flex flex-col gap-3 rounded-2xl border border-yellow-700 bg-gray-900 p-4">
+      <p className="text-center text-sm font-bold text-yellow-300">Showdown</p>
+      <CommunityCards cards={state.board} phase="showdown" />
+      <ol aria-label="Reveal order" className="flex flex-col gap-2">
+        {order.map((player, index) => (
+          <li
+            key={player.id}
+            data-reveal-position={index}
+            data-player={player.id}
+            className="flex items-center justify-between gap-3 rounded-xl bg-gray-800 px-3 py-2"
+          >
+            <span className="min-w-0 flex-1 truncate text-sm text-gray-100">
+              <span className="mr-2 text-xs text-gray-400">{index + 1}</span>
+              {player.name}
             </span>
-            <HoleCards
-              cards={p.hole_cards}
-              revealed={p.revealed}
-              isShowdown={true}
-              onReveal={p.id === myId ? handleReveal : undefined}
-            />
-          </div>
+            <HoleCards cards={player.holeCards} revealed size="sm" label={player.name} />
+          </li>
         ))}
-      </div>
-    </div>
+      </ol>
+    </section>
   );
 }

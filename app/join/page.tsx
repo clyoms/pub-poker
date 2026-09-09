@@ -2,131 +2,101 @@
 
 export const dynamic = 'force-dynamic';
 
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { getClient } from '@/lib/supabase';
-import { chipsFromPreset } from '@/lib/chip-presets';
-import { Room } from '@/types';
-import { Suspense } from 'react';
+import { getGameRepository } from '@/lib/supabase';
+import { createParticipantSession, saveParticipantSession } from '@/lib/session/participant-session';
+import type { RepositoryError } from '@/lib/persistence/game-repository';
+import ErrorState from '@/components/ErrorState';
+import RulesDisclosure from '@/components/RulesDisclosure';
+
+const INPUT = 'rounded-xl bg-gray-800 px-4 py-3 text-base text-white outline-none focus:ring-2 focus:ring-green-500';
 
 function JoinForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  // A shared link carries the code, so the only thing left to type is a name.
   const [code, setCode] = useState(searchParams.get('code')?.toUpperCase() ?? '');
   const [name, setName] = useState('');
   const [joining, setJoining] = useState(false);
-  const [error, setError] = useState('');
+  const [failure, setFailure] = useState<RepositoryError | null>(null);
 
-  async function handleJoin() {
-    if (!name.trim()) { setError('Enter your name'); return; }
-    if (code.length !== 5) { setError('Enter a 5-character room code'); return; }
+  async function join() {
+    if (!name.trim()) {
+      setFailure({ code: 'VALIDATION_ERROR', message: 'Enter the name the table will see.' });
+      return;
+    }
+    if (code.trim().length !== 5) {
+      setFailure({ code: 'VALIDATION_ERROR', message: 'A room code is five characters.' });
+      return;
+    }
 
     setJoining(true);
-    setError('');
-
-    try {
-      const { data: roomData, error: roomError } = await getClient()
-        .from('rooms')
-        .select('*')
-        .eq('id', code.toUpperCase())
-        .single();
-
-      if (roomError || !roomData) {
-        setError('Room not found. Check the code and try again.');
-        setJoining(false);
-        return;
-      }
-
-      const room = roomData as Room;
-
-      if (room.status === 'finished') {
-        setError('This game has ended.');
-        setJoining(false);
-        return;
-      }
-
-      const { data: existingPlayers } = await getClient()
-        .from('players')
-        .select('seat')
-        .eq('room_id', code);
-
-      const takenSeats = (existingPlayers ?? []).map((p: { seat: number }) => p.seat);
-      if (takenSeats.length >= 6) {
-        setError('Room is full (max 6 players).');
-        setJoining(false);
-        return;
-      }
-
-      // Find the next available seat
-      let seat = 0;
-      while (takenSeats.includes(seat)) seat++;
-
-      const playerId = crypto.randomUUID();
-      const chips = chipsFromPreset(room.preset);
-
-      const { error: insertError } = await getClient().from('players').insert({
-        id: playerId,
-        room_id: room.id,
-        name: name.trim(),
-        seat,
-        chips,
-        buy_ins: 1,
-        hole_cards: [],
-        current_bet: 0,
-        total_bet_this_hand: 0,
-        status: 'active',
-        revealed: false,
-      });
-
-      if (insertError) throw insertError;
-
-      sessionStorage.setItem(`player:${room.id}`, playerId);
-      router.push(`/room/${room.id}`);
-    } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : 'Failed to join room');
+    setFailure(null);
+    // One atomic call takes a seat. The old flow read the seats, picked a free
+    // one, then inserted, so two people joining at once could collide.
+    const roomId = code.trim().toUpperCase();
+    const session = createParticipantSession(roomId, name.trim());
+    const result = await getGameRepository().joinRoom({
+      roomId,
+      name: session.name,
+      participantId: session.participantId,
+    });
+    if (!result.ok) {
+      // The typed code decides the copy. An outage used to read "Room not
+      // found", which sent people hunting for a room that was there all along.
+      setFailure(result.error);
       setJoining(false);
+      return;
     }
+    saveParticipantSession(session);
+    router.push(`/room/${roomId}`);
   }
 
   return (
-    <main className="flex flex-col min-h-dvh px-6 py-10 max-w-md mx-auto">
-      <button onClick={() => router.back()} className="text-gray-400 text-sm mb-8 text-left">
+    <main className="mx-auto flex min-h-dvh max-w-md flex-col gap-6 px-6 py-10">
+      <button type="button" onClick={() => router.back()} className="text-left text-sm text-gray-400">
         ← Back
       </button>
 
-      <h1 className="text-2xl font-bold mb-8">Join a Room</h1>
+      <h1 className="text-2xl font-bold text-gray-100">Join a Room</h1>
 
-      <p className="text-xs text-yellow-400 bg-yellow-900/30 rounded-xl px-4 py-3 mb-6">
-        ⚠️ Closing this tab will remove you from the game permanently.
+      <p className="rounded-xl bg-gray-800 px-4 py-3 text-xs text-gray-400">
+        Your seat and chips are kept if you close this tab. Open the same link to come back.
       </p>
 
-      <label className="text-sm text-gray-400 mb-1">Your name</label>
-      <input
-        className="bg-gray-800 rounded-xl px-4 py-3 text-white text-base mb-5 outline-none focus:ring-2 focus:ring-green-500"
-        placeholder="e.g. Ciarán"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        maxLength={20}
-      />
+      <form className="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); void join(); }}>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="join-name" className="text-sm text-gray-400">Your name</label>
+          <input
+            id="join-name" className={INPUT} placeholder="e.g. Ciarán" value={name} maxLength={20}
+            onChange={(event) => setName(event.target.value)}
+          />
+        </div>
 
-      <label className="text-sm text-gray-400 mb-1">Room code</label>
-      <input
-        className="bg-gray-800 rounded-xl px-4 py-3 text-white text-base uppercase tracking-widest mb-5 outline-none focus:ring-2 focus:ring-green-500"
-        placeholder="XXXXX"
-        value={code}
-        onChange={(e) => setCode(e.target.value.toUpperCase().slice(0, 5))}
-        maxLength={5}
-      />
+        <div className="flex flex-col gap-1">
+          <label htmlFor="room-code" className="text-sm text-gray-400">Room code</label>
+          <input
+            id="room-code" className={`${INPUT} uppercase tracking-widest`} placeholder="XXXXX" value={code}
+            maxLength={5}
+            onChange={(event) => setCode(event.target.value.toUpperCase().slice(0, 5))}
+          />
+        </div>
 
-      {error && <p className="text-red-400 text-sm mb-4">{error}</p>}
+        {failure && (
+          <ErrorState error={failure} onRetry={() => setFailure(null)} onHome={() => router.push('/')} />
+        )}
 
-      <button
-        onClick={handleJoin}
-        disabled={joining}
-        className="mt-2 bg-green-600 hover:bg-green-500 active:bg-green-700 disabled:opacity-50 text-white font-semibold text-lg py-4 rounded-2xl transition-colors"
-      >
-        {joining ? 'Joining…' : 'Join Room'}
-      </button>
+        <button
+          type="submit"
+          disabled={joining}
+          className="rounded-2xl bg-green-700 py-4 text-lg font-semibold text-white disabled:opacity-50"
+        >
+          {joining ? 'Taking a seat…' : 'Join Room'}
+        </button>
+      </form>
+
+      <RulesDisclosure />
     </main>
   );
 }

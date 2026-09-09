@@ -2,254 +2,409 @@
 
 export const dynamic = 'force-dynamic';
 
-import { useEffect, useState, useCallback, useRef } from 'react';
-import { useParams, useRouter } from 'next/navigation';
-import { useRoom } from '@/hooks/useRoom';
-import { usePlayers } from '@/hooks/usePlayers';
-import { useMyTurn } from '@/hooks/useMyTurn';
-import { startHand, transferHostIfNeeded } from '@/lib/game-engine';
-import { removePlayer, updatePlayer } from '@/lib/supabase';
-import { processBuy } from '@/lib/game-engine';
-import PlayerList from '@/components/PlayerList';
-import CommunityCards from '@/components/CommunityCards';
-import HoleCards from '@/components/HoleCards';
-import PotDisplay from '@/components/PotDisplay';
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
+import { getGameRepository } from '@/lib/supabase';
+import { useGameRoom } from '@/hooks/useGameRoom';
+import { usePresence } from '@/hooks/usePresence';
+import { useRoomSession } from '@/hooks/useRoomSession';
+import { useTurnNotification } from '@/hooks/useTurnNotification';
+import { useTurnTimer } from '@/hooks/useTurnTimer';
+import { formatMoney } from '@/lib/poker/money';
+import type { RepositoryError } from '@/lib/persistence/game-repository';
+import { createParticipantSession } from '@/lib/session/participant-session';
+import {
+  isTimeoutProposer,
+  nextHostAfterGrace,
+  timeoutActionForCurrentActor,
+  turnTimeoutAction,
+  withPresence,
+} from '@/lib/session/presence';
+import type { GameCommand, PlayerAction } from '@/lib/poker/types';
 import ActionBar from '@/components/ActionBar';
-import QRCodeDisplay from '@/components/QRCodeDisplay';
+import ActionHistory from '@/components/ActionHistory';
+import ConnectionBanner from '@/components/ConnectionBanner';
+import ErrorState from '@/components/ErrorState';
+import GameTable from '@/components/GameTable';
+import HostControls, { type HostAction } from '@/components/HostControls';
+import Lobby from '@/components/Lobby';
+import NotificationSettings from '@/components/NotificationSettings';
+import ReconnectState from '@/components/ReconnectState';
+import type { SeatAction } from '@/components/SeatMap';
 import ShowdownReveal from '@/components/ShowdownReveal';
+import TableDisplay from '@/components/TableDisplay';
 import WinnerAnnouncement from '@/components/WinnerAnnouncement';
-import { Player } from '@/types';
 
-interface WinInfo {
-  winners: Player[];
-  handName: string;
-  potAmount: number;
-}
+const IN_HAND = ['preflop', 'flop', 'turn', 'river', 'showdown'];
 
-export default function RoomPage() {
+/**
+ * The room, on the revisioned command path.
+ *
+ * Every change goes through one atomic command against the canonical game
+ * state, so two honest clients can no longer lose chips or deal a street
+ * twice. The page holds no game rules of its own: it reads state, renders it,
+ * and submits commands. Legality comes from `getLegalActions` inside the
+ * action bar, which is the same function the engine consults.
+ */
+function RoomView() {
   const { id } = useParams<{ id: string }>();
+  const roomId = (id ?? '').toUpperCase();
   const router = useRouter();
-  const { room, loading: roomLoading } = useRoom(id);
-  const { players, loading: playersLoading } = usePlayers(id);
-  const [myId, setMyId] = useState<string | null>(null);
-  const [winInfo, setWinInfo] = useState<WinInfo | null>(null);
-  const [showSettings, setShowSettings] = useState(false);
-  const prevPhaseRef = useRef<string | null>(null);
+  const searchParams = useSearchParams();
+  const repository = useMemo(() => getGameRepository(), []);
 
-  // Load player identity from sessionStorage
+  // The two read-only modes. Neither creates a participant, and neither can
+  // submit a command, so a shared screen cannot fold somebody by accident.
+  const mode: 'play' | 'table' | 'spectate' = searchParams.get('display') === 'table'
+    ? 'table'
+    : searchParams.get('spectate') === '1'
+      ? 'spectate'
+      : 'play';
+
+  const { session, adopt, clear } = useRoomSession(roomId);
+  const activeSession = mode === 'play' ? session : null;
+  const { snapshot, loading, committing, error, reload, submit } = useGameRoom(repository, roomId);
+  const { connection, participants } = usePresence(repository, activeSession);
+
+  const [joinName, setJoinName] = useState('');
+  const [joinError, setJoinError] = useState<RepositoryError | null>(null);
+  const [joining, setJoining] = useState(false);
+  const [showOptions, setShowOptions] = useState(false);
+  const [dismissedSettlement, setDismissedSettlement] = useState<string | null>(null);
+
+  const state = snapshot?.state ?? null;
+  const me = state && activeSession
+    ? state.players.find((player) => player.id === activeSession.participantId) ?? null
+    : null;
+  const isHost = Boolean(state && activeSession && state.hostId === activeSession.participantId);
+  const busy = committing || joining;
+
+  const timer = useTurnTimer(state);
+  const isMyTurn = Boolean(state && me && state.currentActorId === me.id);
+  const alerts = useTurnNotification(isMyTurn);
+
+  // The table watchdog. Presence lives in the participant rows, never in the
+  // snapshot, so the live rows are merged in before any question is asked.
+  // Without this a player who walks away blocks the hand for ever and an
+  // absent host leaves nobody able to deal. One client proposes, chosen by
+  // lowest connected seat, so the rest are not shown a revision conflict they
+  // did nothing to cause.
   useEffect(() => {
-    const stored = sessionStorage.getItem(`player:${id}`);
-    if (!stored) { router.replace('/'); return; }
-    setMyId(stored);
-  }, [id, router]);
-
-  const me = players.find((p) => p.id === myId) ?? null;
-  const isMyTurn = useMyTurn(room, me);
-  const isHost = room?.host_id === myId;
-
-  // Remove player on tab close / unload
-  useEffect(() => {
-    if (!myId || !room) return;
-
-    const handleUnload = () => {
-      // Best-effort: beacon API or synchronous XHR would be more reliable,
-      // but for a pub game this is fine
-      if (room && me) {
-        transferHostIfNeeded(room, players, myId);
-        removePlayer(myId);
+    if (!snapshot?.state || !activeSession) return;
+    const tick = () => {
+      const live = withPresence(snapshot.state, participants);
+      if (!isTimeoutProposer(live, activeSession.participantId)) return;
+      const envelope = { commandId: crypto.randomUUID(), expectedVersion: snapshot.stateVersion };
+      const heir = nextHostAfterGrace(live, Date.now());
+      if (heir) {
+        void submit({ ...envelope, type: 'TRANSFER_HOST', playerId: heir });
+        return;
+      }
+      // Absence first, then the turn clock. Both end in the same command, and
+      // the deadline in the state is what makes it fire once, at one instant,
+      // however many tabs are open.
+      const action = timeoutActionForCurrentActor(live, Date.now()) ?? turnTimeoutAction(live, Date.now());
+      if (action && live.currentActorId) {
+        void submit({
+          ...envelope,
+          type: 'PLAYER_ACTION',
+          playerId: live.currentActorId,
+          handNumber: live.handNumber,
+          action,
+        });
       }
     };
+    const interval = window.setInterval(tick, 2_000);
+    return () => window.clearInterval(interval);
+  }, [activeSession, participants, snapshot, submit]);
 
-    window.addEventListener('beforeunload', handleUnload);
-    return () => window.removeEventListener('beforeunload', handleUnload);
-  }, [myId, room, players, me]);
+  const nextCommand = useCallback(() => ({
+    commandId: crypto.randomUUID(),
+    expectedVersion: snapshot?.stateVersion ?? 0,
+  }), [snapshot?.stateVersion]);
 
-  // Detect phase transition back to 'waiting' → show winner announcement (host only)
-  // The last action log contains winner info — for simplicity we derive from chips delta
-  useEffect(() => {
-    if (!room) return;
-    if (prevPhaseRef.current === 'showdown' && room.current_phase === 'waiting') {
-      // Find who gained chips vs previous snapshot — simplest heuristic is who has the most chips
-      // since we just awarded the pot. In practice: just dismiss any previous win info.
+  const handleJoin = useCallback(async () => {
+    const name = joinName.trim();
+    if (!name) {
+      setJoinError({ code: 'VALIDATION_ERROR', message: 'Enter the name the table will see.' });
+      return;
     }
-    prevPhaseRef.current = room.current_phase;
-  }, [room]);
+    setJoining(true);
+    setJoinError(null);
+    // Build the identity, take the seat, and only then adopt it. Adopting
+    // first starts the presence heartbeat for somebody who is not seated, and
+    // the table answers PARTICIPANT_NOT_RECOGNIZED to every beat.
+    const candidate = createParticipantSession(roomId, name);
+    const result = await repository.joinRoom({ roomId, name, participantId: candidate.participantId });
+    setJoining(false);
+    if (!result.ok) {
+      setJoinError(result.error);
+      return;
+    }
+    adopt(candidate);
+    await reload();
+  }, [adopt, joinName, reload, repository, roomId]);
 
-  // Host auto-starts next hand after a delay when phase returns to 'waiting'
-  const handStartedRef = useRef(false);
-  useEffect(() => {
-    if (!room || !isHost || room.current_phase !== 'waiting' || room.status !== 'active') return;
-    if (handStartedRef.current) return;
+  const handleAction = useCallback((action: PlayerAction, amount?: number) => {
+    if (!state || !activeSession) return;
+    void submit({
+      ...nextCommand(),
+      type: 'PLAYER_ACTION',
+      playerId: activeSession.participantId,
+      handNumber: state.handNumber,
+      action,
+      amount,
+    });
+  }, [activeSession, nextCommand, state, submit]);
 
-    handStartedRef.current = true;
-    const t = setTimeout(async () => {
-      handStartedRef.current = false;
-      await startHand(room, players);
-    }, 3500);
-    return () => { clearTimeout(t); handStartedRef.current = false; };
-  }, [room, isHost, players]);
+  const handleHostAction = useCallback(async (action: HostAction) => {
+    if (!state || !activeSession || !snapshot) return;
+    if (action === 'UNDO') {
+      const result = await repository.undoLastCommand({
+        roomId,
+        expectedVersion: snapshot.stateVersion,
+        commandId: crypto.randomUUID(),
+        playerId: activeSession.participantId,
+      });
+      if (result.ok) await reload();
+      return;
+    }
+    const envelope = nextCommand();
+    const playerId = activeSession.participantId;
+    // The buttons name what the host sees. The engine names what it does, so
+    // the two registration buttons collapse into one command with a flag.
+    const command: GameCommand = action === 'START_HAND' || action === 'NEXT_HAND'
+      ? { ...envelope, type: action }
+      : action === 'OPEN_REGISTRATION' || action === 'CLOSE_REGISTRATION'
+        ? { ...envelope, type: 'SET_REGISTRATION', playerId, open: action === 'OPEN_REGISTRATION' }
+        : { ...envelope, type: action, playerId };
+    void submit(command);
+  }, [activeSession, nextCommand, reload, repository, roomId, snapshot, state, submit]);
 
-  const handleStartGame = useCallback(async () => {
-    if (!room || !isHost) return;
-    await startHand(room, players);
-  }, [room, isHost, players]);
+  const handleSeatAction = useCallback((action: SeatAction) => {
+    if (!activeSession) return;
+    const envelope = nextCommand();
+    void submit(action.type === 'REMOVE'
+      ? { ...envelope, type: 'REMOVE_PLAYER', playerId: activeSession.participantId, targetPlayerId: action.playerId }
+      : {
+        ...envelope, type: 'ASSIGN_SEAT', playerId: activeSession.participantId,
+        targetPlayerId: action.playerId, seat: action.seat ?? 0,
+      });
+  }, [activeSession, nextCommand, submit]);
 
-  const handleRebuy = useCallback(async () => {
-    if (!room || !me) return;
-    await processBuy(room, me);
-    setShowSettings(false);
-  }, [room, me]);
+  const handleReady = useCallback((ready: boolean) => {
+    if (!activeSession) return;
+    void submit({ ...nextCommand(), type: 'SET_READY', playerId: activeSession.participantId, ready });
+  }, [activeSession, nextCommand, submit]);
 
-  const handleReveal = useCallback(async () => {
-    if (!me) return;
-    await updatePlayer(me.id, { revealed: true });
-  }, [me]);
+  const handleRebuy = useCallback(() => {
+    if (!activeSession) return;
+    setShowOptions(false);
+    void submit({ ...nextCommand(), type: 'REBUY', playerId: activeSession.participantId });
+  }, [activeSession, nextCommand, submit]);
 
-  if (roomLoading || playersLoading || !myId) {
+  if (loading) {
     return (
-      <div className="flex items-center justify-center min-h-dvh">
-        <p className="text-gray-400">Loading…</p>
+      <div className="flex min-h-dvh items-center justify-center">
+        <p className="text-gray-400">Loading the table…</p>
       </div>
     );
   }
 
-  if (!room) {
+  // A failure with no table to show is the only full-page error. Anything that
+  // happens mid-hand stays inline, so the game never disappears under a banner.
+  if (!snapshot || !state) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-dvh gap-4 px-6">
-        <p className="text-gray-300">Room not found or has ended.</p>
-        <button onClick={() => router.push('/')} className="text-green-400 underline">Go home</button>
-      </div>
+      <ErrorState
+        variant="page"
+        error={error ?? { code: 'ROOM_NOT_FOUND', message: 'This room could not be loaded.' }}
+        onRetry={() => void reload()}
+        onRefresh={() => void reload()}
+        onHome={() => router.push('/')}
+      />
     );
   }
 
-  if (!me) {
+  if (mode !== 'play') return <TableDisplay state={state} mode={mode} />;
+
+  if (!activeSession || !me) {
+    const full = state.players.length >= 6;
     return (
-      <div className="flex flex-col items-center justify-center min-h-dvh gap-4 px-6">
-        <p className="text-gray-300">You've been removed from this game.</p>
-        <button onClick={() => router.push('/')} className="text-green-400 underline">Go home</button>
-      </div>
+      <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center gap-4 px-6">
+        <h1 className="text-center text-lg font-semibold text-gray-100">Table {state.roomId}</h1>
+        <p className="text-center text-sm text-gray-400">
+          {state.players.length} of 6 seated{state.status === 'active' ? ', a hand is in progress' : ''}
+        </p>
+        {joinError && <ErrorState error={joinError} onRetry={() => setJoinError(null)} onHome={() => router.push('/')} />}
+        {activeSession && !me && <ReconnectState state={state} me={null} onRejoin={() => clear()} />}
+        <label className="text-sm text-gray-400" htmlFor="join-name">Your name</label>
+        <input
+          id="join-name"
+          value={joinName}
+          onChange={(event) => setJoinName(event.target.value)}
+          maxLength={40}
+          disabled={busy || full}
+          className="rounded-xl border border-gray-700 bg-gray-900 px-4 py-3 text-gray-100"
+        />
+        <button
+          type="button"
+          onClick={() => void handleJoin()}
+          disabled={busy || full}
+          className="rounded-2xl bg-green-700 py-4 font-bold text-white disabled:opacity-40"
+        >
+          {full ? 'This table is full' : joining ? 'Taking a seat…' : 'Take a seat'}
+        </button>
+        {state.status === 'active' && !full && (
+          <p className="text-center text-xs text-gray-400">You will be dealt in on the next hand.</p>
+        )}
+        <Link href={`/room/${state.roomId}?spectate=1`} className="text-center text-xs text-gray-400 underline">
+          Watch without taking a seat
+        </Link>
+      </main>
     );
   }
 
-  const isShowdown = room.current_phase === 'showdown';
-  const isWaiting = room.status === 'waiting';
+  const inHand = IN_HAND.includes(state.phase);
+  const showSettlement: boolean = state.phase === 'settled'
+    && state.settlement !== null
+    && dismissedSettlement !== state.settlement.settledAt;
 
   return (
-    <main className="flex flex-col min-h-dvh pb-48 px-4 pt-4 max-w-md mx-auto">
-      {/* Header */}
-      <div className="flex items-center justify-between mb-4">
-        <p className="text-gray-400 text-sm font-mono">{room.id}</p>
+    <main className="mx-auto flex min-h-dvh w-full max-w-4xl flex-col gap-4 px-4 pb-10 pt-4">
+      <div className="flex items-center justify-between">
+        <p className="font-mono text-sm text-gray-400">{state.roomId}</p>
         <button
-          onClick={() => setShowSettings(!showSettings)}
-          className="text-gray-400 text-2xl px-2"
-          aria-label="Settings"
+          type="button"
+          onClick={() => setShowOptions(!showOptions)}
+          aria-label="Options"
+          aria-expanded={showOptions}
+          className="px-3 text-2xl text-gray-400"
         >
           ⋯
         </button>
       </div>
 
-      {/* Settings drawer */}
-      {showSettings && (
-        <div className="bg-gray-800 rounded-2xl p-4 mb-4 border border-gray-700">
-          <p className="text-sm text-gray-400 mb-3">Options</p>
+      <ConnectionBanner connection={connection} committing={committing} />
+      <ReconnectState state={state} me={me} />
+      {me.status === 'waiting_next_hand' && (
+        <p className="rounded-xl border border-gray-700 bg-gray-800 px-4 py-2 text-center text-sm text-gray-300">
+          You will be dealt in on the next hand.
+        </p>
+      )}
+      {error && (
+        <ErrorState error={error} onRetry={() => void reload()} onRefresh={() => void reload()} onHome={() => router.push('/')} />
+      )}
+
+      {showOptions && (
+        <div className="flex flex-col gap-3 rounded-2xl border border-gray-700 bg-gray-800 p-4">
           <button
+            type="button"
             onClick={handleRebuy}
-            className="w-full bg-yellow-700 hover:bg-yellow-600 text-white font-semibold py-3 rounded-xl text-sm"
+            disabled={busy || state.settings.rebuyPolicy !== 'open'}
+            className="rounded-xl bg-yellow-700 py-3 text-sm font-semibold text-white disabled:opacity-40"
           >
-            Rebuy (€{room.buy_in.toFixed(2)})
+            Rebuy {formatMoney(state.settings.buyIn)}
           </button>
-          <p className="text-xs text-gray-500 mt-2 text-center">
-            Adds €{room.buy_in.toFixed(2)} in chips to your stack
-          </p>
+          {state.settings.rebuyPolicy !== 'open' && (
+            <p className="text-center text-xs text-gray-400">This table does not allow rebuys.</p>
+          )}
+          <NotificationSettings
+            preferences={alerts.preferences}
+            permission={alerts.permission}
+            onChange={alerts.setPreferences}
+            onRequestPermission={() => void alerts.requestPermission()}
+          />
+          {/*
+            Undo and end game are needed most in the middle of a hand, and the
+            lobby is gone then. The options panel is where they live while the
+            cards are out, so no host control is ever out of reach.
+          */}
+          {isHost && inHand && (
+            <HostControls
+              state={state}
+              isHost={isHost}
+              busy={busy}
+              onAction={(action) => void handleHostAction(action)}
+            />
+          )}
+          <div className="flex flex-wrap gap-2 text-xs">
+            <Link href={`/room/${state.roomId}/results`} className="rounded-xl bg-gray-700 px-3 py-2 font-semibold text-gray-100">
+              Results and cash out
+            </Link>
+            <Link href={`/room/${state.roomId}?display=table`} className="rounded-xl border border-gray-600 px-3 py-2 font-semibold text-gray-300">
+              Open the tabletop display
+            </Link>
+          </div>
         </div>
       )}
 
-      {/* Waiting lobby */}
-      {isWaiting && (
-        <div className="flex flex-col items-center gap-6 py-6">
-          <QRCodeDisplay roomId={room.id} />
-
-          <div className="w-full">
-            <p className="text-xs text-gray-400 uppercase tracking-widest mb-3 text-center">
-              Players ({players.length}/6)
-            </p>
-            <PlayerList players={players} room={room} myId={myId} />
-          </div>
-
-          {isHost && players.length >= 2 && (
-            <button
-              onClick={handleStartGame}
-              className="w-full bg-green-600 hover:bg-green-500 active:bg-green-700 text-white font-bold text-lg py-4 rounded-2xl"
-            >
-              Start Game
-            </button>
-          )}
-          {isHost && players.length < 2 && (
-            <p className="text-gray-500 text-sm text-center">Waiting for at least 2 players…</p>
-          )}
-          {!isHost && (
-            <p className="text-gray-500 text-sm text-center">Waiting for the host to start…</p>
-          )}
+      {inHand && timer.secondsRemaining !== null && (
+        <div
+          role="status"
+          aria-live="off"
+          className="flex items-center gap-2 rounded-xl border border-gray-700 bg-gray-900 px-3 py-2"
+        >
+          <span className="text-[11px] uppercase tracking-widest text-gray-400">
+            {isMyTurn ? 'Your turn' : 'Turn clock'}
+          </span>
+          <span className="h-1.5 flex-1 overflow-hidden rounded bg-gray-800">
+            <span
+              data-timer-bar
+              className={`block h-full ${timer.fraction < 0.25 ? 'bg-red-500' : 'bg-green-500'}`}
+              style={{ width: `${Math.round(timer.fraction * 100)}%` }}
+            />
+          </span>
+          <span data-timer-seconds className="w-8 text-right font-mono text-sm text-gray-200">
+            {timer.secondsRemaining}s
+          </span>
         </div>
       )}
 
-      {/* Active game */}
-      {!isWaiting && !isShowdown && (
-        <>
-          <div className="flex flex-col gap-5">
-            <PotDisplay pot={room.pot} />
+      {(inHand || state.phase === 'settled') && <GameTable state={state} viewerId={me.id} />}
 
-            <CommunityCards cards={room.community_cards} phase={room.current_phase} />
+      {state.settlement?.reason === 'showdown' && state.phase === 'settled' && <ShowdownReveal state={state} />}
 
-            <div className="flex flex-col items-center gap-2">
-              <p className="text-xs text-gray-400 uppercase tracking-widest">Your cards</p>
-              <HoleCards
-                cards={me.hole_cards}
-                revealed={true}
-                isShowdown={false}
-                large
-              />
-              <p className="text-sm text-gray-400">
-                Stack: <span className="text-green-300 font-mono">€{me.chips.toFixed(2)}</span>
-              </p>
-            </div>
-
-            <PlayerList players={players} room={room} myId={myId} />
-
-            {room.current_actor && (
-              <p className="text-center text-sm text-yellow-300">
-                {room.current_actor === myId
-                  ? "Your turn"
-                  : `${players.find((p) => p.id === room.current_actor)?.name}'s turn`}
-              </p>
-            )}
-          </div>
-
-          {isMyTurn && (
-            <ActionBar room={room} players={players} me={me} />
-          )}
-        </>
-      )}
-
-      {/* Showdown */}
-      {isShowdown && (
-        <ShowdownReveal
-          room={room}
-          players={players}
-          myId={myId}
-          isHost={isHost}
-        />
-      )}
-
-      {/* Winner announcement overlay */}
-      {winInfo && (
+      {showSettlement && state.settlement && (
         <WinnerAnnouncement
-          winners={winInfo.winners}
-          handName={winInfo.handName}
-          potAmount={winInfo.potAmount}
-          onDismiss={() => setWinInfo(null)}
+          key={state.settlement.settledAt}
+          state={state}
+          onDismiss={() => setDismissedSettlement(state.settlement?.settledAt ?? null)}
         />
       )}
+
+      {inHand && <ActionBar state={state} playerId={me.id} busy={busy} onAct={handleAction} />}
+
+      {!inHand && (
+        <Lobby
+          state={state}
+          myId={me.id}
+          isHost={isHost}
+          busy={busy}
+          onHostAction={(action) => void handleHostAction(action)}
+          onSeatAction={handleSeatAction}
+          onReady={handleReady}
+        />
+      )}
+
+      {state.status === 'finished' && (
+        <Link
+          href={`/room/${state.roomId}/results`}
+          className="rounded-2xl bg-green-700 py-3 text-center text-sm font-bold text-white"
+        >
+          See the final result
+        </Link>
+      )}
+
+      <ActionHistory state={state} />
     </main>
+  );
+}
+
+export default function RoomPage() {
+  return (
+    <Suspense fallback={<div className="flex min-h-dvh items-center justify-center"><p className="text-gray-400">Loading the table…</p></div>}>
+      <RoomView />
+    </Suspense>
   );
 }

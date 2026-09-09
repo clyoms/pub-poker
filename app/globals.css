@@ -15,3 +15,85 @@ body {
 * {
   box-sizing: border-box;
 }
+
+/* Focus must be visible for anyone driving the table from a keyboard. */
+:focus-visible {
+  outline: 2px solid #f0c000;
+  outline-offset: 2px;
+}
+
+/* Every control is at least a 44px touch target, as the contract requires. */
+button,
+[role="button"],
+select,
+summary {
+  min-height: 44px;
+}
+
+button.compact-target,
+select.compact-target {
+  min-height: 32px;
+}
+
+/*
+  The table.
+
+  One list of seats renders both layouts. Below 768px it is an ordinary stacked
+  list with the pot and board above it. At 768px and up the same <li> elements
+  are placed around an oval using the --seat-x / --seat-y each one carries, and
+  the centre block moves into the middle of the felt. One DOM, so a screen
+  reader never meets the same six players twice.
+*/
+.poker-table {
+  position: relative;
+}
+
+.poker-felt {
+  display: none;
+}
+
+@media (min-width: 768px) {
+  .poker-table {
+    min-height: 30rem;
+    aspect-ratio: 16 / 10;
+    overflow: hidden;
+  }
+
+  .poker-felt {
+    display: block;
+    position: absolute;
+    inset: 14% 16%;
+    border-radius: 9999px;
+  }
+
+  .poker-center {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(22rem, 46%);
+  }
+
+  .poker-table > .poker-seats {
+    margin: 0;
+  }
+
+  .poker-table > .poker-seats > .poker-seat {
+    position: absolute;
+    left: var(--seat-x);
+    top: var(--seat-y);
+    width: 10rem;
+    transform: translate(-50%, -50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
