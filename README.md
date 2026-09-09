@@ -17,10 +17,10 @@ limit, not an oversight, and it is stated on the home page as well as here.
 
 ```bash
 npm ci
-cp .env.example .env.local
 ```
 
-Fill in `.env.local` from **Supabase → Project Settings → API**:
+Create an ignored `.env.local` and fill it in from
+**Supabase → Project Settings → API**:
 
 | Variable | Where it comes from |
 | --- | --- |
@@ -67,9 +67,11 @@ Two extra views, neither of which takes a seat or can change the game:
 | `npm run test:lighthouse` | Performance budgets, needs a deployed preview |
 | `npm run audit:prod` | Production dependency audit |
 
-The release gate is `npm run check`, `npm run test:integration`,
-`npm run test:e2e`, `npm run build` and `npm run audit:prod`. Every one must
-exit 0. `docs/release-checklist.md` records the last run.
+The local release gate is `npm run check`, `npm run test:integration`,
+`npm run test:e2e`, `npm run test:poker-exhaustive`, `npm run build` and
+`npm run audit:prod`. A deployed preview must also pass Lighthouse with both
+`LHCI_URL` and a live `LHCI_ROOM_URL`. `docs/release-checklist.md` records the
+last run and the security work still required before production.
 
 ## How it is put together
 
@@ -94,3 +96,9 @@ something breaks.
 Rooms, players, commands, hands and events are deleted seven days after a
 room's last activity, all together. The host can end a game at any time. No
 email address, password or account exists to delete.
+
+The trusted-friends limit applies to the database as well as the UI: an
+anon-key API caller can enumerate active room snapshots, including cards. This
+is an accepted no-anti-cheat limitation, not private-card security. Do not
+treat a room code as database authorisation; see the separate function-
+privilege blocker in the release checklist before deploying publicly.

@@ -16,9 +16,16 @@ Last run: 8 September 2026, on Windows 11, Node 22, against Supabase project
 | `npm run audit:prod` | 0 | 0 vulnerabilities |
 | `npm run test:lighthouse` | not run | Needs a deployed preview. See below |
 
-The one skipped integration test is the retention suite, which needs
-`SUPABASE_TEST_SERVICE_ROLE_KEY`. Retention was instead verified by hand
-against the live project, recorded below.
+The retention file has two real cleanup cases and one inverse configuration
+case. Without `SUPABASE_TEST_SERVICE_ROLE_KEY`, the two real cases are skipped
+and the missing-key case runs. With the key set, both real cases run and only
+the missing-key case is skipped. The 8 September command did not have the key,
+so retention was instead verified by hand against the live project, recorded
+below.
+
+The workflow in `.github/workflows/ci.yml` exists only in the local release
+commit. GitHub's default branch is still at `3189a79` and has no Actions
+workflow or run history, so none of the results above is a GitHub CI result.
 
 ## Verified against the live project
 
@@ -49,11 +56,44 @@ against the live project, recorded below.
 
 | Item | Blocked on |
 | --- | --- |
-| Lighthouse budgets | A deployed preview. `next dev` numbers are meaningless, so the run is deliberately not attempted locally. Set `LHCI_URL` to the preview origin and run `npm run test:lighthouse` |
+| Supabase function privileges | A new migration must revoke default `PUBLIC` execution on every public function, explicitly regrant only the five client RPCs to `anon`/`authenticated`, keep `delete_expired_rooms` service-role-only, and make `sync_room_from_snapshot` internal. Source evidence is below |
+| Lighthouse budgets | A deployed preview. `next dev` numbers are meaningless. Set `LHCI_URL` to the preview origin and `LHCI_ROOM_URL` to a live room URL, then run `npm run test:lighthouse` |
 | Web Vitals against real traffic | The same preview, plus `NEXT_PUBLIC_TELEMETRY_URL` if a collector is wanted |
 | The 2-6 device rehearsal | Real phones and real people. See below |
 | Production deployment | Chulainn's decision. Nothing has been deployed |
-| `SUPABASE_TEST_SERVICE_ROLE_KEY` in CI | Would turn the retention integration suite on |
+| GitHub CI | The workflow has not reached the default branch and GitHub reports no workflow runs |
+| `SUPABASE_TEST_SERVICE_ROLE_KEY` in CI | Add it as a GitHub Actions secret. It is referenced only by the integration step on `main` pushes or manual runs of `main`, never by a pull-request/other-branch step, and must never be prefixed `NEXT_PUBLIC_` |
+
+## Supabase source audit
+
+Verdict: **do not ship the current SQL boundary to production**. This is a
+source-based finding; no live privilege probe or database mutation was run.
+
+- All five `game_*` tables enable RLS in
+  `202609040001_game_state.sql:73-77`. Rooms, players, events and hands have
+  explicit `SELECT` grants at line 85, so those reads do not depend on the
+  public-table auto-grants that Supabase removes on 30 October 2026.
+  `game_commands` deliberately has no read policy or explicit `SELECT` grant.
+- The four read policies at lines 79-82 use `using (true)`, so any anonymous
+  API caller can enumerate every row. `game_rooms.game_state` stores player
+  hole cards and the remaining deck. This is the accepted trusted-friends,
+  no-anti-cheat product limitation, but remains a privacy and discovery risk.
+- `commit_game_command` at lines 206-285 accepts the client-produced next
+  snapshot. It enforces revision and idempotency, but deliberately does not
+  reproduce actor authorisation or poker rules in SQL. That is the accepted
+  trusted-client limitation, not an adversarial security control.
+- Every client RPC is `SECURITY DEFINER` and explicitly granted at lines
+  342-346, but the migration never revokes PostgreSQL's default `EXECUTE` from
+  `PUBLIC`. The grants therefore do not define an exclusive allow-list.
+- `202609071400_sync_participant_rows.sql:27-61` creates the internal
+  `SECURITY DEFINER` helper `sync_room_from_snapshot` in `public` without any
+  revoke. A direct caller can change the host/settings, delete participant
+  rows, and reseat players for a supplied room.
+- `202609040002_retention.sql:13-36` grants
+  `delete_expired_rooms()` to `service_role` but does not revoke `PUBLIC`, so
+  source alone does not make it service-role-only. A clean project using the
+  new explicit-grant defaults also needs `UPDATE` on `game_rooms` for the
+  retention test's direct service-role backdate.
 
 ## The device rehearsal
 
@@ -75,4 +115,7 @@ is the resolution of that note.
 
 ## Accepted, with no fix planned
 
-None. No P0, P1, P2 or P3 defect is open.
+- Anonymous enumeration of room snapshots and caller-supplied game commands
+  are accepted residual risks for the explicitly trusted-friends,
+  no-anti-cheat product. They must not be described as private or adversarially
+  secure.

@@ -2,7 +2,9 @@
 
 ## Environment
 
-Two variables, both public and both safe in the browser. See `.env.example`.
+Two variables are required and safe in the browser; two more are optional.
+Create them in an ignored `.env.local` for development and in the Vercel
+project settings for deployments.
 
 | Variable | Required | Notes |
 | --- | --- | --- |
@@ -63,7 +65,11 @@ The app is a standard Next.js 16 build and deploys to Vercel unchanged.
 
 1. Set both Supabase variables in the Vercel project.
 2. Deploy a preview and run the smoke checklist below.
-3. Run `npm run test:lighthouse` with `LHCI_URL` set to the preview origin.
+3. Run `npm run test:lighthouse` with `LHCI_URL` set to the preview origin and
+   `LHCI_ROOM_URL` set to the full URL of a live room created on that preview.
+   `LHCI_URL` targets the public home/create/join routes; `LHCI_ROOM_URL` adds
+   the room-code game route required by the performance
+   contract.
    Never run it against `next dev`: the development server ships unminified
    code and its own overlay, so its numbers mean nothing.
 4. Promote to production only after `docs/release-checklist.md` is complete.
@@ -117,6 +123,15 @@ shows a screen with a reload and a home button rather than a white page.
 policy, an empty permissions policy and HSTS. These stop another site framing
 the app or reading a room code out of a referrer.
 
-They do not change what the app claims. The room code is the only door, the
-deck is visible to a determined participant, and the app is for a group who
-already trust each other.
+They do not make the room code a database authorisation boundary. The current
+anonymous read policy permits an anon-key API caller to enumerate every active
+room snapshot, including the deck and player hole cards. That is an accepted
+residual risk of the trusted-friends, no-anti-cheat model. The separate
+function-privilege blocker in `docs/release-checklist.md` must still be
+resolved before a public production deployment.
+
+The service-role key is used only by the retention integration cases on a
+`main` push or a manual CI run of `main`. Store it as the GitHub Actions secret
+`SUPABASE_TEST_SERVICE_ROLE_KEY`; never expose it to pull-request or
+other-branch code, prefix it with `NEXT_PUBLIC_`, put it in Vercel's browser
+environment, or print it.

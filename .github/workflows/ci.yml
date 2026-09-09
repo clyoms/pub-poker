@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   verify:
@@ -46,7 +47,7 @@ jobs:
     # The integration and end-to-end suites talk to a real Supabase project.
     # Without those secrets there is nothing to talk to, so the job is skipped
     # rather than failed: a fork's pull request cannot have them.
-    if: github.event_name == 'push' || github.repository == github.event.pull_request.head.repo.full_name
+    if: github.event_name != 'pull_request' || github.repository == github.event.pull_request.head.repo.full_name
     env:
       NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
       NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
@@ -60,16 +61,25 @@ jobs:
       - name: Stop early when there is no project to test against
         id: guard
         run: |
-          if [ -z "$NEXT_PUBLIC_SUPABASE_URL" ]; then
+          if [ -z "$NEXT_PUBLIC_SUPABASE_URL" ] || [ -z "$NEXT_PUBLIC_SUPABASE_ANON_KEY" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Supabase secrets are absent, so the integration and end-to-end suites were skipped."
+            echo "::warning::The public Supabase test configuration is incomplete, so the integration and end-to-end suites were skipped."
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.guard.outputs.configured == 'true'
         run: npx playwright install --with-deps chromium
-      - if: steps.guard.outputs.configured == 'true'
+      - if: steps.guard.outputs.configured == 'true' && (github.event_name == 'pull_request' || github.ref != 'refs/heads/main')
+        name: Run Supabase integration tests without admin access
         run: npm run test:integration
+      - if: steps.guard.outputs.configured == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        name: Run Supabase integration tests with retention
+        run: npm run test:integration
+        env:
+          # Trusted main-branch push/manual runs only. Keep this CI-only admin
+          # credential step-scoped; never expose it through NEXT_PUBLIC_ or
+          # print it.
+          SUPABASE_TEST_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_TEST_SERVICE_ROLE_KEY }}
       - if: steps.guard.outputs.configured == 'true'
         run: npm run test:e2e
       - if: always()
