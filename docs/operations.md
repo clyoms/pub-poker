@@ -126,9 +126,10 @@ the app or reading a room code out of a referrer.
 They do not make the room code a database authorisation boundary. The current
 anonymous read policy permits an anon-key API caller to enumerate every active
 room snapshot, including the deck and player hole cards. That is an accepted
-residual risk of the trusted-friends, no-anti-cheat model. The separate
-function-privilege blocker in `docs/release-checklist.md` must still be
-resolved before a public production deployment.
+residual risk of the trusted-friends, no-anti-cheat model. The 10 September
+privilege-hardening migration separately restricts the internal snapshot
+synchroniser to the database owner and retention cleanup to the database owner
+and service role.
 
 The service-role key is used only by the retention integration cases on a
 `main` push or a manual CI run of `main`. Store it as the GitHub Actions secret

@@ -1,31 +1,33 @@
 # Release checklist
 
-Last run: 8 September 2026, on Windows 11, Node 22, against Supabase project
-`xobkoeuvaglnfbzmqpss`. Nothing was committed, pushed or deployed.
+Last run: 10 September 2026, on Windows 11, against Supabase project
+`xobkoeuvaglnfbzmqpss`. The release is committed locally but not yet pushed or
+deployed.
 
 ## The automated gate
 
 | Command | Exit code | Result |
 | --- | --- | --- |
 | `npm ci` | 0 | Clean install from the lockfile |
-| `npm run check` | 0 | Lint clean, types clean, 187 tests in 22 files |
-| `npm run test:integration` | 0 | 25 passed, 1 skipped |
-| `npm run test:e2e` | 0 | 100 passed across desktop 1440x900 and mobile 390x844 |
-| `npm run test:poker-exhaustive` | 0 | All 2,598,960 five-card hands, 71 seconds |
-| `npm run build` | 0 | 6 routes, 2 static and 4 built on demand |
+| `npm run check` | 0 | Lint clean, types clean, 192 tests in 22 files |
+| `npm run test:integration` | 0 | 26 passed, 2 inverse-configuration cases skipped |
+| `npm run test:e2e` | 0 | 100 passed across desktop 1440x900 and mobile 390x844 in 3.8 minutes |
+| `npm run test:poker-exhaustive` | 0 | All 2,598,960 five-card hands, 29 seconds |
+| `npm run build` | 0 | 6 routes, 4 static and 2 built on demand |
 | `npm run audit:prod` | 0 | 0 vulnerabilities |
 | `npm run test:lighthouse` | not run | Needs a deployed preview. See below |
 
 The retention file has two real cleanup cases and one inverse configuration
 case. Without `SUPABASE_TEST_SERVICE_ROLE_KEY`, the two real cases are skipped
 and the missing-key case runs. With the key set, both real cases run and only
-the missing-key case is skipped. The 8 September command did not have the key,
-so retention was instead verified by hand against the live project, recorded
-below.
+the missing-key case is skipped. The 10 September command had both the
+anonymous and service-role keys, so the two live retention cases and the
+anonymous privilege regression ran.
 
-The workflow in `.github/workflows/ci.yml` exists only in the local release
-commit. GitHub's default branch is still at `3189a79` and has no Actions
-workflow or run history, so none of the results above is a GitHub CI result.
+The workflow and its three required secrets are configured, but it exists only
+in the local release commits. GitHub's default branch is still at `3189a79`
+and has no Actions run history, so none of the results above is a GitHub CI
+result yet.
 
 ## Verified against the live project
 
@@ -56,18 +58,16 @@ workflow or run history, so none of the results above is a GitHub CI result.
 
 | Item | Blocked on |
 | --- | --- |
-| Supabase function privileges | A new migration must revoke default `PUBLIC` execution on every public function, explicitly regrant only the five client RPCs to `anon`/`authenticated`, keep `delete_expired_rooms` service-role-only, and make `sync_room_from_snapshot` internal. Source evidence is below |
 | Lighthouse budgets | A deployed preview. `next dev` numbers are meaningless. Set `LHCI_URL` to the preview origin and `LHCI_ROOM_URL` to a live room URL, then run `npm run test:lighthouse` |
 | Web Vitals against real traffic | The same preview, plus `NEXT_PUBLIC_TELEMETRY_URL` if a collector is wanted |
 | The 2-6 device rehearsal | Real phones and real people. See below |
-| Production deployment | Chulainn's decision. Nothing has been deployed |
+| Production deployment | Preview, Lighthouse and the hardware rehearsal must pass first |
 | GitHub CI | The workflow has not reached the default branch and GitHub reports no workflow runs |
-| `SUPABASE_TEST_SERVICE_ROLE_KEY` in CI | Add it as a GitHub Actions secret. It is referenced only by the integration step on `main` pushes or manual runs of `main`, never by a pull-request/other-branch step, and must never be prefixed `NEXT_PUBLIC_` |
 
 ## Supabase source audit
 
-Verdict: **do not ship the current SQL boundary to production**. This is a
-source-based finding; no live privilege probe or database mutation was run.
+Verdict: **the unintended function boundary is fixed**. The live project and
+the checked-in migration were verified on 10 September.
 
 - All five `game_*` tables enable RLS in
   `202609040001_game_state.sql:73-77`. Rooms, players, events and hands have
@@ -82,18 +82,18 @@ source-based finding; no live privilege probe or database mutation was run.
   snapshot. It enforces revision and idempotency, but deliberately does not
   reproduce actor authorisation or poker rules in SQL. That is the accepted
   trusted-client limitation, not an adversarial security control.
-- Every client RPC is `SECURITY DEFINER` and explicitly granted at lines
-  342-346, but the migration never revokes PostgreSQL's default `EXECUTE` from
-  `PUBLIC`. The grants therefore do not define an exclusive allow-list.
-- `202609071400_sync_participant_rows.sql:27-61` creates the internal
-  `SECURITY DEFINER` helper `sync_room_from_snapshot` in `public` without any
-  revoke. A direct caller can change the host/settings, delete participant
-  rows, and reseat players for a supplied room.
-- `202609040002_retention.sql:13-36` grants
-  `delete_expired_rooms()` to `service_role` but does not revoke `PUBLIC`, so
-  source alone does not make it service-role-only. A clean project using the
-  new explicit-grant defaults also needs `UPDATE` on `game_rooms` for the
-  retention test's direct service-role backdate.
+- `20260909233447_harden_game_privileges.sql` revokes default `PUBLIC`
+  function execution, explicitly regrants only the five client RPCs, leaves
+  `sync_room_from_snapshot` postgres-only, and leaves
+  `delete_expired_rooms` available only to postgres and `service_role`.
+- Browser roles now have only `SELECT` on rooms, players, events and hands and
+  no table privilege on `game_commands`. The same anonymous helper-call test
+  failed before the live migration and passed afterward with PostgreSQL code
+  `42501`. Supabase's post-migration security advisor no longer reports either
+  internal function.
+- The remaining advisor warnings are the five intentional browser RPCs and
+  policyless `game_commands`, plus unrelated blocked legacy tables. Performance
+  notices concern only unindexed foreign keys on the legacy schema.
 
 ## The device rehearsal
 

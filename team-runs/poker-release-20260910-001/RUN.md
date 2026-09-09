@@ -8,7 +8,7 @@
 - User outcome: finish the recorded poker release steps, prove standard-deck multiplicity, and fix white dealer-card suit symbols.
 - Starting revision: `3189a79b0b9a688aaee8e94995bcba12c0ce1600` plus the preserved uncommitted implementation from Phases 0–4.
 - Integration workspace: the user's checkout above; Codex is the sole integrator.
-- Source baseline: pending a reviewed checkpoint commit before worker dispatch.
+- Source baseline: `45497830fa3a5041f0039177429789eec17c0c3f` (`feat: rebuild poker app through release gate`).
 - Usage/time cap: not specified.
 - Concurrency: coordinator plus at most two native workers.
 - Attempts: at most three per lane.
@@ -33,8 +33,8 @@
 
 | Lane | Objective | Ownership | Status | Attempts |
 | --- | --- | --- | --- | --- |
-| `visual-cards` | Reproduce and fix dealer-card suit-symbol colour; strengthen deck/card multiplicity coverage | Dedicated worktree; card-rendering components and focused tests only | Prepared | 0/3 |
-| `release-audit` | Audit release records, CI/deployment configuration, Supabase/security boundaries and propose exact corrections | Dedicated worktree; tracker/docs/CI/config tests only | Prepared | 0/3 |
+| `visual-cards` | Reproduce and fix dealer-card suit-symbol colour; strengthen deck/card multiplicity coverage | `C:\Users\chula\AppData\Local\Temp\forge-poker-release-20260910-001-visual`; card-rendering components and focused tests only | Complete: worker `30e5840`, integrated as `b923d64` | 1/3 |
+| `release-audit` | Audit release records, CI/deployment configuration, Supabase/security boundaries and propose exact corrections | `C:\Users\chula\AppData\Local\Temp\forge-poker-release-20260910-001-audit`; tracker/docs/CI/config tests only | Complete: worker `c8ed415`, integrated as `ecc93a7` | 1/3 |
 
 ## Shared interfaces
 
@@ -48,3 +48,7 @@
 
 - Preflight security scan: working tree and Git history contain no secret values; `.env.local` is ignored and untracked.
 - Supabase changelog scanned on 10 September 2026. The relevant upcoming Data API change requires explicit grants for public-schema tables; the release audit will verify the existing migration does that alongside RLS.
+- Card failure reproduced before the fix and the unchanged test passed after it. Combined checks prove suit contrast, hidden-card behaviour and standard-deck multiplicity.
+- Live Supabase migration `harden_game_privileges` applied. Anonymous access to the internal sync and retention functions is removed; focused regression and post-DDL ACL/advisor checks pass.
+- GitHub Actions received the two public Supabase test values and the step-scoped service-role test secret without printing or committing their values.
+- Combined local results: 192 unit tests, 26 live integration tests, 100 desktop/mobile browser journeys, 2,598,960 exhaustive hands, production build and dependency audit all pass. One realtime timeout occurred on the first full integration run; the unchanged focused case passed immediately and the next full suite passed.

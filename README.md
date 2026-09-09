@@ -100,5 +100,5 @@ email address, password or account exists to delete.
 The trusted-friends limit applies to the database as well as the UI: an
 anon-key API caller can enumerate active room snapshots, including cards. This
 is an accepted no-anti-cheat limitation, not private-card security. Do not
-treat a room code as database authorisation; see the separate function-
-privilege blocker in the release checklist before deploying publicly.
+treat a room code as database authorisation. The maintenance functions are
+separately restricted by `20260909233447_harden_game_privileges.sql`.
