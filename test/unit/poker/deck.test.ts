@@ -21,7 +21,23 @@ describe('deck and dealing', () => {
     const deck = createDeck();
     expect(deck).toHaveLength(52);
     expect(new Set(deck.map(cardKey))).toHaveLength(52);
+    for (const rank of ['2', '3', '4', '5', '6', '7', '8', '9', 'T', 'J', 'Q', 'K', 'A']) {
+      expect(deck.filter((card) => card.rank === rank)).toHaveLength(4);
+    }
+    for (const suit of ['s', 'h', 'd', 'c']) {
+      expect(deck.filter((card) => card.suit === suit)).toHaveLength(13);
+    }
     expect(() => assertUniqueCards(deck)).not.toThrow();
+  });
+
+  it('can deal every physical card exactly once', () => {
+    const playerIds = Array.from({ length: 26 }, (_, index) => `p${index}`);
+    const dealt = dealHoleCards(createDeck(), playerIds);
+    const dealtCards = Object.values(dealt.holeCards).flat();
+
+    expect(dealtCards).toHaveLength(52);
+    expect(new Set(dealtCards.map(cardKey))).toHaveLength(52);
+    expect(dealt.nextIndex).toBe(52);
   });
 
   it('shuffles deterministically with an injected source', () => {

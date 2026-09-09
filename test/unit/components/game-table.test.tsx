@@ -1,6 +1,7 @@
 import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import GameTable, { ovalPosition, seatOrder } from '@/components/GameTable';
+import HoleCards from '@/components/HoleCards';
 import { revealsCards } from '@/components/PlayerSeat';
 import SidePots from '@/components/SidePots';
 import { formatMoney } from '@/lib/poker/money';
@@ -129,6 +130,53 @@ describe('what the seats say', () => {
 });
 
 describe('who may see which cards', () => {
+  it('gives face-up black hole-card suits an explicit dark colour', () => {
+    render(<HoleCards cards={[{ rank: 'A', suit: 's' }]} revealed />);
+
+    expect(screen.getByText('♠')).toHaveClass('text-gray-900');
+  });
+
+  it('colours every face-up hole-card suit for contrast on the white face', () => {
+    render(<HoleCards cards={[
+      { rank: 'A', suit: 's' },
+      { rank: 'K', suit: 'c' },
+      { rank: 'Q', suit: 'h' },
+      { rank: 'J', suit: 'd' },
+    ]} revealed />);
+
+    expect(screen.getByText('♠')).toHaveClass('text-gray-900');
+    expect(screen.getByText('♣')).toHaveClass('text-gray-900');
+    expect(screen.getByText('♥')).toHaveClass('text-red-600');
+    expect(screen.getByText('♦')).toHaveClass('text-red-600');
+  });
+
+  it('keeps explicit suit colours on small and large hole cards', () => {
+    render(
+      <>
+        <HoleCards cards={[{ rank: 'A', suit: 's' }]} revealed size="sm" label="Small" />
+        <HoleCards cards={[{ rank: 'A', suit: 'h' }]} revealed size="lg" label="Large" />
+      </>,
+    );
+
+    expect(screen.getByRole('img', { name: 'ace of spades' })).toHaveClass('w-8', 'h-11');
+    expect(screen.getByText('♠')).toHaveClass('text-gray-900');
+    expect(screen.getByRole('img', { name: 'ace of hearts' })).toHaveClass('w-16', 'h-22');
+    expect(screen.getByText('♥')).toHaveClass('text-red-600');
+  });
+
+  it('keeps hidden hole cards as unchanged blue backs', () => {
+    const { container } = render(<HoleCards cards={[
+      { rank: 'A', suit: 's' },
+      { rank: 'A', suit: 'h' },
+    ]} revealed={false} size="lg" />);
+
+    expect(container.querySelectorAll('[data-card="back"]')).toHaveLength(2);
+    expect(container.querySelector('[data-card="As"]')).not.toBeInTheDocument();
+    for (const back of container.querySelectorAll('[data-card="back"]')) {
+      expect(back).toHaveClass('w-16', 'h-22', 'border-blue-700', 'bg-blue-900');
+    }
+  });
+
   it('shows the viewer their own hand and nobody else’s', () => {
     const state = startGame(makeLobbyState(3));
     render(<GameTable state={state} viewerId="p0" />);
